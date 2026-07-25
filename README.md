@@ -1,12 +1,10 @@
 # Academic Paper Q&A — RAG System
 
-[![CI](https://github.com/<your-github-username>/academic-paper-qa-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/<your-github-username>/academic-paper-qa-rag/actions/workflows/ci.yml)
+[![CI](https://github.com/mohammed-benghanem/academic-paper-qa-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/mohammed-benghanem/academic-paper-qa-rag/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
 
 A Retrieval-Augmented Generation (RAG) application for querying academic PDF papers in natural language. Upload research papers, ask questions, and get answers grounded in the source text with citations — powered by a local LLM (via [Ollama](https://ollama.com)), so no data leaves your machine.
-
-> Replace `<your-github-username>` above once this repo is pushed to GitHub so the CI badge resolves.
 
 ## Why this project
 
