@@ -1,190 +1,199 @@
-import chromadb
-from sentence_transformers import SentenceTransformer
-from typing import List, Tuple, Dict, Any
-import os
-import logging
-import PyPDF2
-import io
 import hashlib
+import io
+import logging
 import re
-import ollama
-import requests
-import time
+from typing import Any
 
-logging.basicConfig(level=logging.INFO)
+import chromadb
+import ollama
+import pypdf
+import requests
+from sentence_transformers import SentenceTransformer
+
+from .config import Settings, get_settings
+
 logger = logging.getLogger(__name__)
 
+
 class AcademicRAGSystem:
-    def __init__(self, persist_directory: str = "./chroma_db"):
-        self.persist_directory = persist_directory
-        self.embedding_model = None
+    """Retrieval-Augmented Generation pipeline for academic PDF papers.
+
+    Pipeline: PDF text extraction -> sentence-aware chunking -> embedding ->
+    ChromaDB storage -> semantic retrieval -> (optional) LLM-generated answer.
+    """
+
+    def __init__(self, settings: Settings | None = None):
+        self.settings = settings or get_settings()
+        self.embedding_model: SentenceTransformer | None = None
         self.chroma_client = None
         self.collection = None
         self.ollama_available = False
-        self.ollama_client = None
-        self.available_models = []
-        
+        self.ollama_client: ollama.Client | None = None
+        self.available_models: list[str] = []
+
         self._initialize_components()
-    
+
     def _initialize_components(self):
-        """Initialize all components of the RAG system"""
         try:
-            # Initialize embedding model
-            logger.info("Loading sentence transformer model...")
-            self.embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
-            
-            # Initialize ChromaDB
-            logger.info("Initializing ChromaDB...")
-            self.chroma_client = chromadb.PersistentClient(path=self.persist_directory)
-            
-            # Create or get collection
+            logger.info(f"Loading embedding model '{self.settings.embedding_model_name}'...")
+            self.embedding_model = SentenceTransformer(self.settings.embedding_model_name)
+
+            logger.info(f"Initializing ChromaDB at '{self.settings.chroma_persist_dir}'...")
+            self.chroma_client = chromadb.PersistentClient(path=self.settings.chroma_persist_dir)
+
+            # Cosine similarity gives meaningful, bounded confidence scores.
             self.collection = self.chroma_client.get_or_create_collection(
-                name="academic_papers",
-                metadata={"description": "Academic papers for Q&A system"}
+                name=self.settings.collection_name,
+                metadata={"description": "Academic papers for Q&A system", "hnsw:space": "cosine"},
             )
-            
-            # Initialize Ollama
+
             self._initialize_ollama()
-            
-            logger.info("✅ RAG system initialized successfully")
-            
-        except Exception as e:
-            logger.error(f"Error initializing RAG system: {e}")
+
+            logger.info("RAG system initialized successfully")
+        except Exception:
+            logger.exception("Error initializing RAG system")
             raise
-    
+
     def _initialize_ollama(self):
-        """Initialize Ollama client and check availability"""
         try:
-            # Check if Ollama is running
-            response = requests.get('http://localhost:11434/api/tags', timeout=10)
+            response = requests.get(
+                f"{self.settings.ollama_host}/api/tags",
+                timeout=self.settings.ollama_timeout_seconds,
+            )
             if response.status_code == 200:
-                self.ollama_available = True
-                self.ollama_client = ollama.Client(host='http://localhost:11434')
-                
-                # List available models
-                models_data = response.json().get('models', [])
-                self.available_models = [model['name'] for model in models_data]
-                
+                models_data = response.json().get("models", [])
+                self.available_models = [model["name"] for model in models_data]
+
                 if self.available_models:
-                    logger.info(f"✅ Ollama is available. Models: {self.available_models}")
+                    self.ollama_available = True
+                    self.ollama_client = ollama.Client(host=self.settings.ollama_host)
+                    logger.info(f"Ollama available. Models: {self.available_models}")
                 else:
-                    logger.warning("Ollama is running but no models found")
+                    logger.warning("Ollama is running but no models are pulled")
                     self.ollama_available = False
             else:
-                logger.warning("Ollama is not running on localhost:11434")
+                logger.warning("Ollama did not respond with HTTP 200")
                 self.ollama_available = False
-                
-        except Exception as e:
+        except requests.RequestException as e:
             logger.warning(f"Ollama not available: {e}")
             self.ollama_available = False
-    
-    def extract_text_from_pdf(self, pdf_file) -> str:
-        """Extract text from PDF file"""
+
+    def _select_model(self) -> str | None:
+        if not self.available_models:
+            return None
+        preferred = self.settings.ollama_default_model
+        if preferred and preferred in self.available_models:
+            return preferred
+        return self.available_models[0]
+
+    def extract_text_from_pdf(self, pdf_bytes: bytes) -> str:
+        """Extract text from a PDF file's raw bytes."""
         try:
-            pdf_reader = PyPDF2.PdfReader(io.BytesIO(pdf_file))
-            text = ""
-            for page in pdf_reader.pages:
-                text += page.extract_text() + "\n"
-            return text
-        except Exception as e:
-            logger.error(f"Error extracting text from PDF: {e}")
+            pdf_reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+            pages = [page.extract_text() or "" for page in pdf_reader.pages]
+            return "\n".join(pages)
+        except Exception:
+            logger.exception("Error extracting text from PDF")
             raise
-    
-    def chunk_text(self, text: str, chunk_size: int = 512, overlap: int = 50) -> List[str]:
-        """Split text into overlapping chunks"""
-        sentences = re.split(r'[.!?]+', text)
+
+    def chunk_text(self, text: str, chunk_size: int | None = None, overlap_sentences: int | None = None) -> list[str]:
+        """Split text into overlapping, sentence-aligned chunks of roughly `chunk_size` words."""
+        chunk_size = chunk_size or self.settings.chunk_size_words
+        overlap_sentences = overlap_sentences if overlap_sentences is not None else self.settings.chunk_overlap_sentences
+
+        sentences = re.split(r"(?<=[.!?])\s+", text)
         sentences = [s.strip() for s in sentences if s.strip()]
-        
+
+        if not sentences:
+            return [text] if text.strip() else []
+
         chunks = []
-        current_chunk = []
+        current_chunk: list[str] = []
         current_length = 0
-        
+
         for sentence in sentences:
             sentence_length = len(sentence.split())
             if current_length + sentence_length > chunk_size and current_chunk:
                 chunks.append(" ".join(current_chunk))
-                current_chunk = current_chunk[-2:]
+                current_chunk = current_chunk[-overlap_sentences:] if overlap_sentences else []
                 current_length = sum(len(s.split()) for s in current_chunk)
-            
+
             current_chunk.append(sentence)
             current_length += sentence_length
-        
+
         if current_chunk:
             chunks.append(" ".join(current_chunk))
-            
-        return chunks if chunks else [text]
-    
-    def add_documents(self, documents: List[Dict[str, Any]]):
-        """Add documents to the vector database"""
+
+        return chunks
+
+    def add_documents(self, documents: list[dict[str, Any]]):
+        """Chunk, embed, and store documents in the vector database."""
         try:
-            texts = []
-            metadatas = []
-            ids = []
-            
+            texts, metadatas, ids = [], [], []
+
             for doc in documents:
                 text = doc["text"]
                 metadata = doc["metadata"]
                 doc_id = doc["id"]
-                
+
                 chunks = self.chunk_text(text)
-                
+
                 for i, chunk in enumerate(chunks):
                     texts.append(chunk)
-                    metadatas.append({
-                        **metadata,
-                        "chunk_id": i,
-                        "total_chunks": len(chunks),
-                        "source": metadata.get('source', 'Unknown')
-                    })
-                    chunk_hash = hashlib.md5(f"{doc_id}_{i}".encode()).hexdigest()
-                    ids.append(chunk_hash)
-            
+                    metadatas.append(
+                        {
+                            **metadata,
+                            "chunk_id": i,
+                            "total_chunks": len(chunks),
+                            "source": metadata.get("source", "Unknown"),
+                        }
+                    )
+                    ids.append(hashlib.md5(f"{doc_id}_{i}".encode()).hexdigest())
+
             if texts:
-                embeddings = self.embedding_model.encode(texts).tolist()
-                
-                self.collection.add(
-                    embeddings=embeddings,
-                    documents=texts,
-                    metadatas=metadatas,
-                    ids=ids
-                )
-                logger.info(f"✅ Added {len(texts)} chunks from {len(documents)} documents")
-                
-        except Exception as e:
-            logger.error(f"Error adding documents: {e}")
+                embeddings = self.embedding_model.encode(texts, normalize_embeddings=True).tolist()
+                self.collection.add(embeddings=embeddings, documents=texts, metadatas=metadatas, ids=ids)
+                logger.info(f"Added {len(texts)} chunks from {len(documents)} document(s)")
+
+            return len(texts)
+        except Exception:
+            logger.exception("Error adding documents")
             raise
-    
-    def search(self, query: str, top_k: int = 3) -> List[Tuple[str, Dict]]:
-        """Search for relevant documents"""
+
+    def search(self, query: str, top_k: int = 3) -> list[tuple[str, dict, float]]:
+        """Search for relevant chunks. Returns (text, metadata, similarity) tuples, most similar first."""
         try:
-            query_embedding = self.embedding_model.encode([query]).tolist()
-            
+            if self.collection.count() == 0:
+                return []
+
+            query_embedding = self.embedding_model.encode([query], normalize_embeddings=True).tolist()
+
             results = self.collection.query(
                 query_embeddings=query_embedding,
-                n_results=top_k
+                n_results=min(top_k, self.collection.count()),
+                include=["documents", "metadatas", "distances"],
             )
-            
-            documents = results['documents'][0]
-            metadatas = results['metadatas'][0]
-            
-            return list(zip(documents, metadatas))
-            
-        except Exception as e:
-            logger.error(f"Error searching: {e}")
+
+            documents = results["documents"][0]
+            metadatas = results["metadatas"][0]
+            distances = results["distances"][0]
+
+            # Cosine distance -> similarity in [0, 1] (clamped for numerical safety).
+            similarities = [max(0.0, min(1.0, 1 - d)) for d in distances]
+
+            return list(zip(documents, metadatas, similarities, strict=True))
+        except Exception:
+            logger.exception("Error searching")
             return []
-    
-    def generate_answer_with_ollama(self, question: str, context: List[str]) -> str:
-        """Generate answer using Ollama LLM"""
+
+    def generate_answer_with_ollama(self, question: str, context: list[str]) -> str:
         try:
-            if not self.available_models:
+            model = self._select_model()
+            if not model:
                 return self.generate_simple_answer(question, context)
-            
-            model = self.available_models[0]  # Use first available model
-            
-            # Prepare context
-            context_text = "\n\n".join([f"Source {i+1}: {doc}" for i, doc in enumerate(context)])
-            
-            # Create optimized prompt for academic Q&A
+
+            context_text = "\n\n".join(f"Source {i + 1}: {doc}" for i, doc in enumerate(context))
+
             system_prompt = """You are an expert academic research assistant. Your task is to provide accurate, comprehensive answers based ONLY on the provided context from academic papers.
 
 IMPORTANT GUIDELINES:
@@ -202,97 +211,119 @@ IMPORTANT GUIDELINES:
 QUESTION: {question}
 
 Based strictly on the context above, please provide a comprehensive answer:"""
-            
-            # Generate response
+
             response = self.ollama_client.generate(
                 model=model,
                 prompt=prompt,
                 system=system_prompt,
                 options={
-                    'temperature': 0.3,
-                    'top_k': 40,
-                    'top_p': 0.9,
-                    'num_predict': 1024  # Longer responses for academic content
-                }
+                    "temperature": self.settings.llm_temperature,
+                    "top_k": 40,
+                    "top_p": 0.9,
+                    "num_predict": self.settings.llm_num_predict,
+                },
             )
-            
-            return response['response']
-            
-        except Exception as e:
-            logger.error(f"Error generating answer with Ollama: {e}")
+
+            return response["response"]
+        except Exception:
+            logger.exception("Error generating answer with Ollama")
             return self.generate_simple_answer(question, context)
-    
-    def generate_simple_answer(self, question: str, context: List[str]) -> str:
-        """Generate simple extractive answer (fallback)"""
+
+    def generate_simple_answer(self, question: str, context: list[str]) -> str:
+        """Extractive fallback answer used when no LLM is available."""
         if not context:
             return "I couldn't find relevant information in the uploaded documents to answer this question."
-        
-        # Create a comprehensive response
-        context_summary = "\n".join([f"• {doc[:250]}..." for doc in context])
-        
-        response = f"""**Based on semantic search of your academic papers:**
+
+        context_summary = "\n".join(f"- {doc[:250]}..." for doc in context)
+
+        return f"""**Based on semantic search of your academic papers:**
 
 **Question:** {question}
 
 **Relevant information found:**
 {context_summary}
 
-**Summary:** The system has retrieved the most relevant sections from your academic papers. For more detailed, AI-powered answers, ensure Ollama is running with the llama2 model."""
-        
-        return response
-    
-    def query(self, question: str, top_k: int = 3, use_llm: bool = True) -> Dict[str, Any]:
-        """Main query function"""
+**Note:** This is an extractive result. Start Ollama with a pulled model for AI-generated answers."""
+
+    def query(self, question: str, top_k: int = 3, use_llm: bool = True) -> dict[str, Any]:
         try:
-            # Search for relevant documents
             search_results = self.search(question, top_k)
-            
+
             if not search_results:
                 return {
                     "answer": "No relevant information found in the knowledge base. Please upload some academic papers (PDFs) first.",
                     "sources": [],
                     "confidence": 0.0,
-                    "llm_used": False
+                    "llm_used": False,
                 }
-            
-            # Extract documents and sources
-            documents = [doc for doc, _ in search_results]
-            sources = list(set([meta.get('source', 'Unknown') for _, meta in search_results]))
-            
-            # Generate answer
-            if use_llm and self.ollama_available and self.available_models:
+
+            documents = [doc for doc, _, _ in search_results]
+            similarities = [sim for _, _, sim in search_results]
+            sources = sorted({meta.get("source", "Unknown") for _, meta, _ in search_results})
+
+            if use_llm and self.ollama_available:
                 answer = self.generate_answer_with_ollama(question, documents)
-                llm_used = True
+                llm_used = self._select_model() is not None
             else:
                 answer = self.generate_simple_answer(question, documents)
                 llm_used = False
-            
-            # Calculate confidence score
-            confidence = min(1.0, len(documents) / top_k)
-            
+
+            confidence = sum(similarities) / len(similarities)
+
             return {
                 "answer": answer,
                 "sources": sources,
-                "confidence": confidence,
-                "llm_used": llm_used
+                "confidence": round(confidence, 4),
+                "llm_used": llm_used,
             }
-            
         except Exception as e:
-            logger.error(f"Error in query: {e}")
+            logger.exception("Error in query")
             return {
-                "answer": f"Error processing query: {str(e)}",
+                "answer": f"Error processing query: {e}",
                 "sources": [],
                 "confidence": 0.0,
-                "llm_used": False
+                "llm_used": False,
             }
 
     def get_document_count(self) -> int:
-        """Get the number of documents in the collection"""
         try:
             return self.collection.count()
-        except:
+        except Exception:
             return 0
-    
-    def get_available_models(self) -> List[str]:
-        """Get list of available Ollama models"""
+
+    def list_documents(self) -> list[dict[str, Any]]:
+        """Return one summary entry per uploaded source document."""
+        try:
+            data = self.collection.get(include=["metadatas"])
+            summaries: dict[str, dict[str, Any]] = {}
+
+            for metadata in data.get("metadatas", []):
+                source = metadata.get("source", "Unknown")
+                if source not in summaries:
+                    summaries[source] = {
+                        "source": source,
+                        "chunk_count": 0,
+                        "file_size": metadata.get("file_size"),
+                        "pages": metadata.get("pages"),
+                    }
+                summaries[source]["chunk_count"] += 1
+
+            return sorted(summaries.values(), key=lambda d: d["source"])
+        except Exception:
+            logger.exception("Error listing documents")
+            return []
+
+    def delete_document(self, source: str) -> int:
+        """Delete all chunks belonging to a source document. Returns the number of chunks removed."""
+        try:
+            existing = self.collection.get(where={"source": source}, include=[])
+            ids = existing.get("ids", [])
+            if ids:
+                self.collection.delete(ids=ids)
+            return len(ids)
+        except Exception:
+            logger.exception(f"Error deleting document '{source}'")
+            raise
+
+    def get_available_models(self) -> list[str]:
         return self.available_models
