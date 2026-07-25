@@ -1,121 +1,181 @@
-# Academic Paper Q&A System with RAG
+# Academic Paper Q&A — RAG System
 
-## Overview
-A Retrieval-Augmented Generation (RAG) system that enables intelligent querying of academic papers using AI. Upload PDF research papers and ask natural language questions to get AI-powered answers with source references.
+[![CI](https://github.com/<your-github-username>/academic-paper-qa-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/<your-github-username>/academic-paper-qa-rag/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
+
+A Retrieval-Augmented Generation (RAG) application for querying academic PDF papers in natural language. Upload research papers, ask questions, and get answers grounded in the source text with citations — powered by a local LLM (via [Ollama](https://ollama.com)), so no data leaves your machine.
+
+> Replace `<your-github-username>` above once this repo is pushed to GitHub so the CI badge resolves.
+
+## Why this project
+
+Reading through dozens of PDFs to answer a single question ("what dataset did they use?", "what were the limitations?") doesn't scale. This system indexes papers into a vector database and retrieves the most relevant passages for a question, then asks a local LLM to synthesize an answer strictly from that retrieved context — reducing hallucination and keeping the whole pipeline private and free to run.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Client
+        UI[Streamlit UI]
+    end
+
+    subgraph API["FastAPI Backend"]
+        Upload["/upload"]
+        Query["/query"]
+        Docs["/documents"]
+    end
+
+    subgraph Pipeline["RAG Pipeline"]
+        Extract[PDF Text Extraction]
+        Chunk[Sentence-aware Chunking]
+        Embed[Sentence-Transformers\nEmbeddings]
+        Store[(ChromaDB\nVector Store)]
+        Retrieve[Cosine Similarity\nRetrieval]
+        Generate[Ollama LLM\nAnswer Generation]
+    end
+
+    UI -->|PDF upload| Upload --> Extract --> Chunk --> Embed --> Store
+    UI -->|question| Query --> Retrieve --> Store
+    Retrieve --> Generate --> UI
+    UI --> Docs --> Store
+```
+
+**Flow:** PDF → text extraction → sentence-aware chunking → embedding (`all-MiniLM-L6-v2`) → ChromaDB → cosine-similarity retrieval → context-grounded LLM answer with source attribution and a confidence score derived from retrieval similarity.
 
 ## Features
-- **PDF Processing**: Extract and process academic papers
-- **Semantic Search**: Find relevant content using vector embeddings
-- **AI Answers**: Get intelligent responses using local LLM (Ollama)
-- **Source Tracking**: See which documents provided information
-- **Web Interface**: User-friendly Streamlit application
 
-## Tech Stack
-- **Backend**: Python, FastAPI, ChromaDB
-- **Frontend**: Streamlit
-- **AI/ML**: Sentence Transformers, Ollama, RAG Architecture
-- **Processing**: PyPDF2, Vector Embeddings
+- **PDF ingestion** with text extraction and overlapping, sentence-aware chunking
+- **Semantic search** over document chunks using sentence embeddings and cosine similarity
+- **Grounded answers** from a local LLM (Ollama), with a deterministic extractive fallback when no LLM is available
+- **Source attribution** — every answer lists which uploaded papers it drew from
+- **Similarity-based confidence score**, not a placeholder heuristic
+- **Document management** — list and delete indexed papers via the API or UI
+- **Config via environment variables** (`.env`), no hardcoded paths or hosts
+- **Dockerized** — one command brings up backend, frontend, and Ollama together
+- **Tested** — pytest suite with a mocked RAG layer (no GPU/model download needed to run CI) plus a manual live smoke test
 
-## Installation
+## Tech stack
 
-### 1. Clone Repository
+| Layer | Technology |
+|---|---|
+| Backend API | FastAPI, Pydantic, Uvicorn |
+| Vector store | ChromaDB (persistent, cosine similarity) |
+| Embeddings | Sentence-Transformers (`all-MiniLM-L6-v2`) |
+| LLM | Ollama (local, pluggable model) |
+| PDF parsing | PyPDF2 |
+| Frontend | Streamlit |
+| Testing | Pytest, FastAPI `TestClient` |
+| Tooling | Docker Compose, Ruff, GitHub Actions |
+
+## Quick start
+
+### Option A — Docker Compose (recommended)
+
+Requires only Docker.
+
 ```bash
-git clone <repository-url>
-cd academic-rag-system
+docker compose up --build
 ```
-## How to Use
 
-1. **Start the Services**
-   ```bash
-   # Terminal 1 - Start Ollama
-   ollama serve
+This starts Ollama, the FastAPI backend (`localhost:8000`), and the Streamlit frontend (`localhost:8501`). Pull a model into the running Ollama container before asking questions:
 
-   # Terminal 2 - Start Backend
-   cd backend
-   python run.py
+```bash
+docker compose exec ollama ollama pull llama3
+```
 
-   # Terminal 3 - Start Frontend
-   cd frontend
-   streamlit run app.py
+### Option B — Manual setup
 
+Requires Python 3.11 and [Ollama](https://ollama.com) installed locally.
 
+```bash
+# 1. Start Ollama and pull a model
+ollama serve
+ollama pull llama3
 
-### File Descriptions
+# 2. Backend
+cd backend
+python -m venv .venv && source .venv/bin/activate  # .venv\Scripts\activate on Windows
+pip install -r requirements.txt
+cp .env.example .env   # optional: customize chunk size, model, ports, etc.
+python run.py
 
-**Backend Files:**
-- `backend/app/main.py` - FastAPI application with all API endpoints
-- `backend/app/rag.py` - RAG system implementation (PDF processing, vector search, LLM integration)
-- `backend/app/models.py` - Data models for requests/responses
-- `backend/run.py` - Server startup script
-- `backend/requirements.txt` - Backend dependencies (FastAPI, ChromaDB, Ollama, etc.)
+# 3. Frontend (new terminal)
+cd frontend
+pip install -r requirements.txt
+streamlit run app.py
+```
 
-**Frontend Files:**
-- `frontend/app.py` - Streamlit web interface
-- `frontend/requirements.txt` - Frontend dependencies (Streamlit, requests)
+Open `http://localhost:8501`, upload a PDF, and start asking questions.
 
-**Generated Directories:**
-- `chroma_db/` - Auto-created vector database storage
-- `__pycache__/` - Python cache files (auto-generated)
+## Configuration
 
+All settings live in [`backend/app/config.py`](backend/app/config.py) and can be overridden via environment variables or a `backend/.env` file (see [`.env.example`](backend/.env.example)):
 
+| Variable | Default | Description |
+|---|---|---|
+| `CHROMA_PERSIST_DIR` | `./chroma_db` | Vector store location |
+| `EMBEDDING_MODEL_NAME` | `all-MiniLM-L6-v2` | Sentence-Transformers model |
+| `CHUNK_SIZE_WORDS` | `512` | Target chunk size |
+| `CHUNK_OVERLAP_SENTENCES` | `2` | Sentences carried over between chunks |
+| `OLLAMA_HOST` | `http://localhost:11434` | Ollama server URL |
+| `OLLAMA_DEFAULT_MODEL` | *(auto: first available)* | Pin a specific pulled model |
+| `MAX_UPLOAD_SIZE_MB` | `25` | Upload size limit |
 
-## Skills Demonstrated
+## API reference
 
-### 🤖 AI & Machine Learning
-- **RAG Systems**: End-to-end Retrieval-Augmented Generation implementation
-- **Vector Databases**: ChromaDB for semantic search and similarity matching
-- **LLM Integration**: Ollama for local language model deployment and management
-- **Embedding Models**: Sentence Transformers (all-MiniLM-L6-v2) for text vectorization
-- **Prompt Engineering**: Optimized prompts for academic content and research papers
-- **Semantic Search**: Cosine similarity-based document retrieval
-- **Text Processing**: PDF extraction, chunking, and preprocessing pipelines
+Interactive docs are auto-generated at `http://localhost:8000/docs` (Swagger UI). Summary:
 
-### 💻 Backend Development
-- **FastAPI**: Modern Python web framework with automatic OpenAPI documentation
-- **RESTful APIs**: Clean endpoint design with proper HTTP status codes
-- **Async Programming**: Efficient handling of concurrent requests
-- **Data Validation**: Pydantic models for request/response validation
-- **Error Handling**: Comprehensive exception handling and user-friendly error messages
-- **API Documentation**: Auto-generated interactive API docs (Swagger UI)
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/` | Health check — subsystem status, available models, chunk count |
+| `POST` | `/upload` | Upload a PDF; extracts, chunks, and indexes it |
+| `POST` | `/query` | Ask a question; returns answer, sources, and confidence |
+| `GET` | `/documents` | List indexed source documents with chunk counts |
+| `DELETE` | `/documents/{source}` | Remove a document and its chunks from the index |
+| `GET` | `/documents/count` | Total indexed chunk count |
+| `GET` | `/models` | List Ollama models available to the server |
 
-### 🌐 Frontend Development
-- **Streamlit**: Interactive web application framework for data apps
-- **User Experience**: Intuitive interface design for academic researchers
-- **Real-time Updates**: Live processing feedback and dynamic results display
-- **File Handling**: PDF upload with progress indicators
-- **State Management**: Session state management for user interactions
+## Testing
 
-### 🏗️ System Architecture
-- **Microservices Architecture**: Separate backend API and frontend application
-- **RAG Pipeline**: Document ingestion → embedding → storage → retrieval → generation
-- **Vector Search**: Semantic similarity-based document retrieval system
-- **Local AI Processing**: Privacy-focused local model deployment
-- **Modular Design**: Separated concerns with clear component boundaries
+```bash
+cd backend
+pip install -r requirements-dev.txt
+pytest -v          # unit + API tests (mocked RAG layer, no external services needed)
+ruff check .        # lint
+```
 
-### 📊 Data Engineering
-- **PDF Processing**: PyPDF2 for text extraction from academic papers
-- **Text Chunking**: Smart chunking strategies with overlap preservation
-- **Vectorization**: 384-dimensional embeddings for semantic search
-- **Data Pipeline**: ETL process for document ingestion and indexing
-- **Metadata Management**: Source tracking and document attribution
+For a real end-to-end check against a running backend + Ollama instance:
 
-### 🔧 DevOps & Tools
-- **Dependency Management**: Comprehensive requirements specification
-- **Local Development**: Environment setup and configuration
-- **API Testing**: Endpoint validation and system health checks
-- **Version Control**: Git for project management and collaboration
-- **Documentation**: Comprehensive README and code documentation
+```bash
+python backend/scripts/smoke_test.py
+```
 
-### 🎯 Domain Expertise
-- **Academic Research Tools**: Understanding of researcher workflows and needs
-- **Natural Language Processing**: Text understanding and generation capabilities
-- **Information Retrieval**: Advanced search and relevance ranking
-- **AI Ethics**: Local processing for data privacy and security
-- **Research Methodology**: Understanding of academic paper structure and content
+## Project structure
 
-### 🔄 MLOps Practices
-- **Model Management**: Local LLM deployment and version control
-- **Pipeline Orchestration**: End-to-end RAG workflow management
-- **Performance Monitoring**: Confidence scoring and quality assessment
-- **System Health**: Comprehensive monitoring and status endpoints
-- **Scalability Considerations**: Vector database performance optimization
+```
+backend/
+  app/
+    main.py       # FastAPI routes
+    rag.py        # RAG pipeline: extraction, chunking, embedding, retrieval, generation
+    models.py     # Pydantic request/response schemas
+    config.py     # Environment-driven settings
+  tests/          # pytest suite (mocked RAG system)
+  scripts/        # manual smoke test against a live stack
+  Dockerfile
+frontend/
+  app.py          # Streamlit UI
+  Dockerfile
+docker-compose.yml
+```
+
+## Known limitations / roadmap
+
+- Retrieval is single-vector cosine similarity; no re-ranking or hybrid (BM25 + vector) search yet
+- No authentication — intended for local/single-user use
+- No streaming responses from the LLM (answers return in one shot)
+- No multi-tenant document isolation (all uploads share one collection)
+
+## License
+
+[MIT](LICENSE)

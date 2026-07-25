@@ -46,3 +46,8 @@ models/llama-*.gguf
 
 # Environment variables
 .env
+
+# Local tooling
+.claude/
+.venv/
+.pytest_cache/
