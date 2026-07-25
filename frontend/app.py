@@ -2,7 +2,7 @@ import streamlit as st
 import requests
 import time
 import os
-from typing import List, Dict
+from typing import Dict
 
 # Configure the app
 st.set_page_config(
@@ -11,8 +11,8 @@ st.set_page_config(
     layout="wide"
 )
 
-# Backend API URL
-API_URL = "http://localhost:8000"
+# Backend API URL (override with BACKEND_URL env var, e.g. when running in Docker)
+API_URL = os.environ.get("BACKEND_URL", "http://localhost:8000")
 
 def check_backend_health():
     """Check if backend is running and Ollama status"""
@@ -49,12 +49,32 @@ def upload_document(file) -> Dict:
         return {"status": "error", "detail": str(e)}
 
 def get_document_count() -> int:
-    """Get number of documents in database"""
+    """Get number of chunks in database"""
     try:
         response = requests.get(f"{API_URL}/documents/count", timeout=5)
         return response.json().get("document_count", 0)
-    except:
+    except Exception:
         return 0
+
+
+def list_documents() -> list:
+    """Get list of uploaded source documents"""
+    try:
+        response = requests.get(f"{API_URL}/documents", timeout=10)
+        response.raise_for_status()
+        return response.json()
+    except Exception:
+        return []
+
+
+def delete_document(source: str) -> Dict:
+    """Delete a document by its source filename"""
+    try:
+        response = requests.delete(f"{API_URL}/documents/{requests.utils.quote(source, safe='')}", timeout=15)
+        response.raise_for_status()
+        return response.json()
+    except Exception as e:
+        return {"error": str(e)}
 
 def main():
     st.title("🤖 Academic Paper Q&A with Ollama LLM")
@@ -90,12 +110,12 @@ def main():
         
         # Document count
         doc_count = get_document_count()
-        st.metric("Documents in Database", doc_count)
-    
+        st.metric("Chunks in Database", doc_count)
+
     # Sidebar for document management
     with st.sidebar:
         st.header("📄 Document Management")
-        
+
         # Document upload
         uploaded_file = st.file_uploader("Upload Academic Paper (PDF)", type="pdf")
         if uploaded_file is not None:
@@ -103,10 +123,27 @@ def main():
                 with st.spinner("Processing document..."):
                     result = upload_document(uploaded_file)
                     if result.get("status") == "success":
-                        st.success(f"✅ Document processed successfully!")
+                        st.success(f"✅ Document processed ({result.get('chunks_created', 0)} chunks)!")
                         st.rerun()
                     else:
                         st.error(f"❌ Failed to process document: {result.get('detail', 'Unknown error')}")
+
+        # Uploaded documents list with delete option
+        documents = list_documents()
+        if documents:
+            st.subheader("📚 Uploaded Papers")
+            for doc in documents:
+                doc_col1, doc_col2 = st.columns([4, 1])
+                with doc_col1:
+                    st.caption(f"{doc['source']} ({doc['chunk_count']} chunks)")
+                with doc_col2:
+                    if st.button("🗑️", key=f"delete_{doc['source']}", help=f"Delete {doc['source']}"):
+                        result = delete_document(doc["source"])
+                        if "error" not in result:
+                            st.success(f"Deleted {doc['source']}")
+                            st.rerun()
+                        else:
+                            st.error(f"Failed to delete: {result['error']}")
         
         # AI Settings
         st.header("⚙️ AI Settings")
