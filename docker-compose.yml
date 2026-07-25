@@ -19,11 +19,14 @@ services:
       - ollama
 
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        # Must be reachable from the browser (the SPA runs client-side), not
+        # from inside the Docker network — hence localhost, not "backend".
+        VITE_API_URL: http://localhost:8000
     ports:
-      - "8501:8501"
-    environment:
-      - BACKEND_URL=http://backend:8000
+      - "3000:80"
     depends_on:
       - backend
 

@@ -17,7 +17,7 @@ Reading through dozens of PDFs to answer a single question ("what dataset did th
 ```mermaid
 flowchart LR
     subgraph Client
-        UI[Streamlit UI]
+        UI[React SPA]
     end
 
     subgraph API["FastAPI Backend"]
@@ -50,23 +50,24 @@ flowchart LR
 - **Grounded answers** from a local LLM (Ollama), with a deterministic extractive fallback when no LLM is available
 - **Source attribution** — every answer lists which uploaded papers it drew from
 - **Similarity-based confidence score**, not a placeholder heuristic
-- **Document management** — list and delete indexed papers via the API or UI
+- **Document management** — upload, list, and delete indexed papers, with drag-and-drop in the UI
+- **Type-safe frontend** — a React + TypeScript SPA with interfaces mirroring the backend's Pydantic schemas
 - **Config via environment variables** (`.env`), no hardcoded paths or hosts
 - **Dockerized** — one command brings up backend, frontend, and Ollama together
-- **Tested** — pytest suite with a mocked RAG layer (no GPU/model download needed to run CI) plus a manual live smoke test
+- **Tested** — pytest (backend) and Vitest + React Testing Library (frontend), both mocking external services so CI needs no GPU, model downloads, or a running Ollama
 
 ## Tech stack
 
 | Layer | Technology |
 |---|---|
+| Frontend | React 19, TypeScript, Vite, Tailwind CSS |
 | Backend API | FastAPI, Pydantic, Uvicorn |
 | Vector store | ChromaDB (persistent, cosine similarity) |
 | Embeddings | Sentence-Transformers (`all-MiniLM-L6-v2`) |
 | LLM | Ollama (local, pluggable model) |
-| PDF parsing | PyPDF2 |
-| Frontend | Streamlit |
-| Testing | Pytest, FastAPI `TestClient` |
-| Tooling | Docker Compose, Ruff, GitHub Actions |
+| PDF parsing | pypdf |
+| Testing | Pytest + FastAPI `TestClient` (backend), Vitest + React Testing Library (frontend) |
+| Tooling | Docker Compose, Ruff, oxlint, Prettier, GitHub Actions |
 
 ## Quick start
 
@@ -78,7 +79,7 @@ Requires only Docker.
 docker compose up --build
 ```
 
-This starts Ollama, the FastAPI backend (`localhost:8000`), and the Streamlit frontend (`localhost:8501`). Pull a model into the running Ollama container before asking questions:
+This starts Ollama, the FastAPI backend (`localhost:8000`), and the React frontend (`localhost:3000`). Pull a model into the running Ollama container before asking questions:
 
 ```bash
 docker compose exec ollama ollama pull llama3
@@ -86,7 +87,7 @@ docker compose exec ollama ollama pull llama3
 
 ### Option B — Manual setup
 
-Requires Python 3.11 and [Ollama](https://ollama.com) installed locally.
+Requires Python 3.11, Node.js 22, and [Ollama](https://ollama.com) installed locally.
 
 ```bash
 # 1. Start Ollama and pull a model
@@ -102,11 +103,12 @@ python run.py
 
 # 3. Frontend (new terminal)
 cd frontend
-pip install -r requirements.txt
-streamlit run app.py
+npm install
+cp .env.example .env.local   # optional: point at a non-default backend URL
+npm run dev
 ```
 
-Open `http://localhost:8501`, upload a PDF, and start asking questions.
+Open `http://localhost:5173`, upload a PDF, and start asking questions.
 
 ## Configuration
 
@@ -121,6 +123,8 @@ All settings live in [`backend/app/config.py`](backend/app/config.py) and can be
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama server URL |
 | `OLLAMA_DEFAULT_MODEL` | *(auto: first available)* | Pin a specific pulled model |
 | `MAX_UPLOAD_SIZE_MB` | `25` | Upload size limit |
+
+The frontend has a single build-time variable, `VITE_API_URL` (see [`frontend/.env.example`](frontend/.env.example)), defaulting to `http://localhost:8000`. Vite bakes this in at build time, so it must be a URL reachable from the *browser* — not from inside a Docker network.
 
 ## API reference
 
@@ -139,10 +143,18 @@ Interactive docs are auto-generated at `http://localhost:8000/docs` (Swagger UI)
 ## Testing
 
 ```bash
+# Backend
 cd backend
 pip install -r requirements-dev.txt
 pytest -v          # unit + API tests (mocked RAG layer, no external services needed)
 ruff check .        # lint
+
+# Frontend
+cd frontend
+npm install
+npm test            # Vitest + React Testing Library
+npm run lint         # oxlint
+npm run format:check # Prettier
 ```
 
 For a real end-to-end check against a running backend + Ollama instance:
@@ -164,8 +176,12 @@ backend/
   scripts/        # manual smoke test against a live stack
   Dockerfile
 frontend/
-  app.py          # Streamlit UI
-  Dockerfile
+  src/
+    api/          # typed API client + interfaces mirroring the backend schemas
+    components/   # Header, DocumentPanel, QueryPanel, AnswerCard, ...
+    hooks/        # useHealth, useDocuments, useTheme
+    App.tsx
+  Dockerfile      # multi-stage: Vite build -> nginx
 docker-compose.yml
 ```
 
