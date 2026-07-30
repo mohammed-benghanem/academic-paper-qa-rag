@@ -22,15 +22,17 @@ describe('AnswerCard', () => {
   it('renders the answer, sources, and llm badge for a successful result', () => {
     const result: QueryResponse = {
       answer: 'The methodology was **qualitative**.',
-      sources: ['paper.pdf'],
+      sources: [{ source: 'paper.pdf', similarity: 0.72, rerank_score: 0.91 }],
       confidence: 0.8,
       llm_used: true,
+      reranked: true,
     }
     render(<AnswerCard result={result} isLoading={false} error={null} responseTimeMs={1234} />)
 
     expect(screen.getByText(/qualitative/)).toBeInTheDocument()
-    expect(screen.getByText('paper.pdf')).toBeInTheDocument()
+    expect(screen.getByText('paper.pdf · 91%')).toBeInTheDocument()
     expect(screen.getByText('AI-generated answer')).toBeInTheDocument()
+    expect(screen.getByText('Re-ranked')).toBeInTheDocument()
     expect(screen.getByText('1.2s')).toBeInTheDocument()
   })
 
@@ -40,8 +42,10 @@ describe('AnswerCard', () => {
       sources: [],
       confidence: 0.4,
       llm_used: false,
+      reranked: false,
     }
     render(<AnswerCard result={result} isLoading={false} error={null} responseTimeMs={null} />)
     expect(screen.getByText('Semantic search result')).toBeInTheDocument()
+    expect(screen.queryByText('Re-ranked')).not.toBeInTheDocument()
   })
 })

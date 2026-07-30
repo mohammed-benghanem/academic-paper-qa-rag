@@ -19,12 +19,12 @@ function App() {
   const [queryError, setQueryError] = useState<string | null>(null)
   const [responseTimeMs, setResponseTimeMs] = useState<number | null>(null)
 
-  const handleQuery = async (question: string, topK: number, useLlm: boolean) => {
+  const handleQuery = async (question: string, topK: number, useLlm: boolean, useReranker: boolean) => {
     setIsQuerying(true)
     setQueryError(null)
     const start = performance.now()
     try {
-      const data = await queryDocuments({ question, top_k: topK, use_llm: useLlm })
+      const data = await queryDocuments({ question, top_k: topK, use_llm: useLlm, use_reranker: useReranker })
       setResult(data)
       setResponseTimeMs(performance.now() - start)
     } catch (err) {
@@ -65,6 +65,7 @@ function App() {
             onSubmit={handleQuery}
             isLoading={isQuerying}
             ollamaAvailable={health?.ollama_available ?? false}
+            rerankerAvailable={health?.reranker_available ?? false}
             hasDocuments={documents.length > 0}
           />
           <AnswerCard result={result} isLoading={isQuerying} error={queryError} responseTimeMs={responseTimeMs} />

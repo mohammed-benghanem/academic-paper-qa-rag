@@ -44,6 +44,12 @@ export function Header({ health, healthError, theme, onToggleTheme }: HeaderProp
             />
           )}
           {backendUp && (
+            <StatusPill
+              ok={health?.reranker_available ?? false}
+              label={health?.reranker_available ? 'Re-ranker ready' : 'Re-ranker offline'}
+            />
+          )}
+          {backendUp && (
             <span className="hidden rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 sm:inline dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
               {health!.document_count} chunk{health!.document_count === 1 ? '' : 's'} indexed
             </span>

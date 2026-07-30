@@ -4,6 +4,7 @@ def test_health_check(client):
     data = response.json()
     assert data["status"] == "healthy"
     assert data["model_loaded"] is True
+    assert data["reranker_available"] is True
     assert "available_models" in data
 
 
@@ -49,7 +50,9 @@ def test_upload_then_query_and_list_and_delete(client):
     query_response = client.post("/query", json={"question": "What did the paper find?"})
     assert query_response.status_code == 200
     query_data = query_response.json()
-    assert "paper.pdf" in query_data["sources"]
+    assert any(source["source"] == "paper.pdf" for source in query_data["sources"])
+    assert query_data["reranked"] is True
+    assert query_data["sources"][0]["rerank_score"] is not None
 
     delete_response = client.delete("/documents/paper.pdf")
     assert delete_response.status_code == 200
@@ -57,3 +60,15 @@ def test_upload_then_query_and_list_and_delete(client):
 
     missing_delete_response = client.delete("/documents/paper.pdf")
     assert missing_delete_response.status_code == 404
+
+
+def test_query_with_reranker_disabled_reflects_in_response(client):
+    client.post("/upload", files={"file": ("paper.pdf", b"%PDF-fake-bytes", "application/pdf")})
+
+    response = client.post(
+        "/query", json={"question": "What did the paper find?", "use_reranker": False}
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["reranked"] is False
+    assert all(source["rerank_score"] is None for source in data["sources"])

@@ -40,16 +40,23 @@ export function AnswerCard({ result, isLoading, error, responseTimeMs }: AnswerC
   return (
     <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span
-          className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${
-            result.llm_used
-              ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-400'
-              : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-          }`}
-        >
-          {result.llm_used ? <SparklesIcon className="h-3.5 w-3.5" /> : <SearchIcon className="h-3.5 w-3.5" />}
-          {result.llm_used ? 'AI-generated answer' : 'Semantic search result'}
-        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${
+              result.llm_used
+                ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-400'
+                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+            }`}
+          >
+            {result.llm_used ? <SparklesIcon className="h-3.5 w-3.5" /> : <SearchIcon className="h-3.5 w-3.5" />}
+            {result.llm_used ? 'AI-generated answer' : 'Semantic search result'}
+          </span>
+          {result.reranked && (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-400">
+              Re-ranked
+            </span>
+          )}
+        </div>
         {responseTimeMs !== null && (
           <span className="text-xs text-slate-400">{(responseTimeMs / 1000).toFixed(1)}s</span>
         )}
@@ -65,14 +72,23 @@ export function AnswerCard({ result, isLoading, error, responseTimeMs }: AnswerC
         <div>
           <p className="mb-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">Sources</p>
           <div className="flex flex-wrap gap-1.5">
-            {result.sources.map((source) => (
-              <span
-                key={source}
-                className="rounded-full border border-slate-200 px-2.5 py-1 text-xs text-slate-600 dark:border-slate-700 dark:text-slate-300"
-              >
-                {source}
-              </span>
-            ))}
+            {result.sources.map((source) => {
+              const displayScore = source.rerank_score ?? source.similarity
+              const tooltip =
+                source.rerank_score !== null
+                  ? `Vector similarity: ${Math.round(source.similarity * 100)}% · Re-ranked relevance: ${Math.round(source.rerank_score * 100)}%`
+                  : `Vector similarity: ${Math.round(source.similarity * 100)}%`
+
+              return (
+                <span
+                  key={source.source}
+                  title={tooltip}
+                  className="rounded-full border border-slate-200 px-2.5 py-1 text-xs text-slate-600 dark:border-slate-700 dark:text-slate-300"
+                >
+                  {source.source} · {Math.round(displayScore * 100)}%
+                </span>
+              )
+            })}
           </div>
         </div>
       )}

@@ -26,6 +26,7 @@ describe('api client', () => {
         model_loaded: true,
         db_initialized: true,
         ollama_available: false,
+        reranker_available: false,
         available_models: [],
         document_count: 0,
       },

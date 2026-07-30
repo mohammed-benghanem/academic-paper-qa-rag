@@ -10,20 +10,28 @@ const SAMPLE_QUESTIONS = [
 ]
 
 interface QueryPanelProps {
-  onSubmit: (question: string, topK: number, useLlm: boolean) => void
+  onSubmit: (question: string, topK: number, useLlm: boolean, useReranker: boolean) => void
   isLoading: boolean
   ollamaAvailable: boolean
+  rerankerAvailable: boolean
   hasDocuments: boolean
 }
 
-export function QueryPanel({ onSubmit, isLoading, ollamaAvailable, hasDocuments }: QueryPanelProps) {
+export function QueryPanel({
+  onSubmit,
+  isLoading,
+  ollamaAvailable,
+  rerankerAvailable,
+  hasDocuments,
+}: QueryPanelProps) {
   const [question, setQuestion] = useState('')
   const [topK, setTopK] = useState(3)
   const [useLlm, setUseLlm] = useState(true)
+  const [useReranker, setUseReranker] = useState(true)
 
   const submit = () => {
     if (!question.trim() || isLoading) return
-    onSubmit(question.trim(), topK, useLlm)
+    onSubmit(question.trim(), topK, useLlm, useReranker)
   }
 
   return (
@@ -80,6 +88,17 @@ export function QueryPanel({ onSubmit, isLoading, ollamaAvailable, hasDocuments 
               className="rounded accent-indigo-600"
             />
             Use AI answer {!ollamaAvailable && '(Ollama offline)'}
+          </label>
+
+          <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={useReranker}
+              disabled={!rerankerAvailable}
+              onChange={(e) => setUseReranker(e.target.checked)}
+              className="rounded accent-indigo-600"
+            />
+            Re-rank results {!rerankerAvailable && '(unavailable)'}
           </label>
         </div>
 

@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.3
     llm_num_predict: int = 1024
 
+    # Re-ranking
+    reranker_model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    rerank_candidate_multiplier: int = 4
+    rerank_max_candidates: int = 50
+
     # Uploads
     max_upload_size_mb: int = 25
 

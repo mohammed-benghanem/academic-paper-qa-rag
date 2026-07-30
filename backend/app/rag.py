@@ -1,6 +1,7 @@
 import hashlib
 import io
 import logging
+import math
 import re
 from typing import Any
 
@@ -8,7 +9,7 @@ import chromadb
 import ollama
 import pypdf
 import requests
-from sentence_transformers import SentenceTransformer
+from sentence_transformers import CrossEncoder, SentenceTransformer
 
 from .config import Settings, get_settings
 
@@ -30,6 +31,8 @@ class AcademicRAGSystem:
         self.ollama_available = False
         self.ollama_client: ollama.Client | None = None
         self.available_models: list[str] = []
+        self.reranker: CrossEncoder | None = None
+        self.reranker_available = False
 
         self._initialize_components()
 
@@ -48,11 +51,22 @@ class AcademicRAGSystem:
             )
 
             self._initialize_ollama()
+            self._initialize_reranker()
 
             logger.info("RAG system initialized successfully")
         except Exception:
             logger.exception("Error initializing RAG system")
             raise
+
+    def _initialize_reranker(self):
+        try:
+            logger.info(f"Loading re-ranker model '{self.settings.reranker_model_name}'...")
+            self.reranker = CrossEncoder(self.settings.reranker_model_name)
+            self.reranker_available = True
+        except Exception:
+            logger.exception("Re-ranker model failed to load; falling back to vector search only")
+            self.reranker = None
+            self.reranker_available = False
 
     def _initialize_ollama(self):
         try:
@@ -160,17 +174,28 @@ class AcademicRAGSystem:
             logger.exception("Error adding documents")
             raise
 
-    def search(self, query: str, top_k: int = 3) -> list[tuple[str, dict, float]]:
-        """Search for relevant chunks. Returns (text, metadata, similarity) tuples, most similar first."""
+    def search(self, query: str, top_k: int = 3, use_reranker: bool = True) -> list[dict[str, Any]]:
+        """Search for relevant chunks. Returns dicts with text/metadata/similarity/rerank_score, most relevant first."""
         try:
             if self.collection.count() == 0:
                 return []
+
+            apply_rerank = use_reranker and self.reranker_available
+
+            if apply_rerank:
+                candidate_k = min(
+                    self.collection.count(),
+                    max(top_k, top_k * self.settings.rerank_candidate_multiplier),
+                    self.settings.rerank_max_candidates,
+                )
+            else:
+                candidate_k = min(top_k, self.collection.count())
 
             query_embedding = self.embedding_model.encode([query], normalize_embeddings=True).tolist()
 
             results = self.collection.query(
                 query_embeddings=query_embedding,
-                n_results=min(top_k, self.collection.count()),
+                n_results=candidate_k,
                 include=["documents", "metadatas", "distances"],
             )
 
@@ -181,10 +206,32 @@ class AcademicRAGSystem:
             # Cosine distance -> similarity in [0, 1] (clamped for numerical safety).
             similarities = [max(0.0, min(1.0, 1 - d)) for d in distances]
 
-            return list(zip(documents, metadatas, similarities, strict=True))
+            candidates = [
+                {"text": doc, "metadata": meta, "similarity": sim, "rerank_score": None}
+                for doc, meta, sim in zip(documents, metadatas, similarities, strict=True)
+            ]
+
+            if apply_rerank:
+                return self.rerank(query, candidates, top_k)
+            return candidates[:top_k]
         except Exception:
             logger.exception("Error searching")
             return []
+
+    def rerank(self, query: str, candidates: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
+        """Re-score candidates with the cross-encoder and return the top_k, most relevant first."""
+        if not candidates:
+            return []
+
+        pairs = [[query, c["text"]] for c in candidates]
+        raw_scores = self.reranker.predict(pairs)
+
+        for candidate, raw_score in zip(candidates, raw_scores, strict=True):
+            # ms-marco cross-encoders output unbounded logits; squash to [0, 1] to match the similarity scale.
+            candidate["rerank_score"] = 1 / (1 + math.exp(-float(raw_score)))
+
+        candidates.sort(key=lambda c: c["rerank_score"], reverse=True)
+        return candidates[:top_k]
 
     def generate_answer_with_ollama(self, question: str, context: list[str]) -> str:
         try:
@@ -245,9 +292,9 @@ Based strictly on the context above, please provide a comprehensive answer:"""
 
 **Note:** This is an extractive result. Start Ollama with a pulled model for AI-generated answers."""
 
-    def query(self, question: str, top_k: int = 3, use_llm: bool = True) -> dict[str, Any]:
+    def query(self, question: str, top_k: int = 3, use_llm: bool = True, use_reranker: bool = True) -> dict[str, Any]:
         try:
-            search_results = self.search(question, top_k)
+            search_results = self.search(question, top_k, use_reranker)
 
             if not search_results:
                 return {
@@ -255,11 +302,26 @@ Based strictly on the context above, please provide a comprehensive answer:"""
                     "sources": [],
                     "confidence": 0.0,
                     "llm_used": False,
+                    "reranked": False,
                 }
 
-            documents = [doc for doc, _, _ in search_results]
-            similarities = [sim for _, _, sim in search_results]
-            sources = sorted({meta.get("source", "Unknown") for _, meta, _ in search_results})
+            documents = [r["text"] for r in search_results]
+            applied_rerank = any(r["rerank_score"] is not None for r in search_results)
+
+            sources = []
+            seen_sources = set()
+            for r in search_results:
+                source = r["metadata"].get("source", "Unknown")
+                if source in seen_sources:
+                    continue
+                seen_sources.add(source)
+                sources.append(
+                    {
+                        "source": source,
+                        "similarity": round(r["similarity"], 4),
+                        "rerank_score": round(r["rerank_score"], 4) if r["rerank_score"] is not None else None,
+                    }
+                )
 
             if use_llm and self.ollama_available:
                 answer = self.generate_answer_with_ollama(question, documents)
@@ -268,13 +330,17 @@ Based strictly on the context above, please provide a comprehensive answer:"""
                 answer = self.generate_simple_answer(question, documents)
                 llm_used = False
 
-            confidence = sum(similarities) / len(similarities)
+            if applied_rerank:
+                confidence = sum(r["rerank_score"] for r in search_results) / len(search_results)
+            else:
+                confidence = sum(r["similarity"] for r in search_results) / len(search_results)
 
             return {
                 "answer": answer,
                 "sources": sources,
                 "confidence": round(confidence, 4),
                 "llm_used": llm_used,
+                "reranked": applied_rerank,
             }
         except Exception as e:
             logger.exception("Error in query")
@@ -283,6 +349,7 @@ Based strictly on the context above, please provide a comprehensive answer:"""
                 "sources": [],
                 "confidence": 0.0,
                 "llm_used": False,
+                "reranked": False,
             }
 
     def get_document_count(self) -> int:

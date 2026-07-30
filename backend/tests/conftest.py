@@ -12,6 +12,7 @@ class FakeRAGSystem:
         self.embedding_model = object()
         self.collection = object()
         self.ollama_available = True
+        self.reranker_available = True
         self._documents: dict[str, dict[str, Any]] = {}
 
     def get_available_models(self) -> list[str]:
@@ -45,19 +46,29 @@ class FakeRAGSystem:
             return 1
         return 0
 
-    def query(self, question: str, top_k: int = 3, use_llm: bool = True):
+    def query(self, question: str, top_k: int = 3, use_llm: bool = True, use_reranker: bool = True):
         if not self._documents:
             return {
                 "answer": "No relevant information found in the knowledge base. Please upload some academic papers (PDFs) first.",
                 "sources": [],
                 "confidence": 0.0,
                 "llm_used": False,
+                "reranked": False,
             }
+        applied_rerank = use_reranker and self.reranker_available
         return {
             "answer": f"Fake answer to: {question}",
-            "sources": list(self._documents.keys()),
+            "sources": [
+                {
+                    "source": source,
+                    "similarity": 0.8,
+                    "rerank_score": 0.95 if applied_rerank else None,
+                }
+                for source in self._documents
+            ],
             "confidence": 0.9,
             "llm_used": use_llm and self.ollama_available,
+            "reranked": applied_rerank,
         }
 
 

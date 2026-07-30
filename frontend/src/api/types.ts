@@ -5,6 +5,7 @@ export interface HealthResponse {
   model_loaded: boolean
   db_initialized: boolean
   ollama_available: boolean
+  reranker_available: boolean
   available_models: string[]
   document_count: number
 }
@@ -13,13 +14,21 @@ export interface QueryRequest {
   question: string
   top_k?: number
   use_llm?: boolean
+  use_reranker?: boolean
+}
+
+export interface SourceInfo {
+  source: string
+  similarity: number
+  rerank_score: number | null
 }
 
 export interface QueryResponse {
   answer: string
-  sources: string[]
+  sources: SourceInfo[]
   confidence: number
   llm_used: boolean
+  reranked: boolean
 }
 
 export interface DocumentUpload {

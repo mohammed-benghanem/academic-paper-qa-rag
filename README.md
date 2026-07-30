@@ -29,25 +29,28 @@ flowchart LR
         Chunk[Sentence-aware Chunking]
         Embed[Sentence-Transformers\nEmbeddings]
         Store[(ChromaDB\nVector Store)]
-        Retrieve[Cosine Similarity\nRetrieval]
+        Retrieve[Cosine Similarity\nRetrieval - wide candidate pool]
+        Rerank[Cross-Encoder\nRe-rank]
         Generate[Ollama LLM\nAnswer Generation]
     end
 
     UI -->|PDF upload| Upload --> Extract --> Chunk --> Embed --> Store
     UI -->|question| Query --> Retrieve --> Store
-    Retrieve --> Generate --> UI
+    Retrieve --> Rerank --> Generate --> UI
     UI --> Docs --> Store
 ```
 
-**Flow:** PDF → text extraction → sentence-aware chunking → embedding (`all-MiniLM-L6-v2`) → ChromaDB → cosine-similarity retrieval → context-grounded LLM answer with source attribution and a confidence score derived from retrieval similarity.
+**Flow:** PDF → text extraction → sentence-aware chunking → embedding (`all-MiniLM-L6-v2`) → ChromaDB → cosine-similarity retrieval over a wide candidate pool → cross-encoder re-ranking (`ms-marco-MiniLM-L-6-v2`) down to the final top-k → context-grounded LLM answer with source attribution and a confidence score.
+
+Retrieval is two-stage: a fast bi-encoder pass casts a wide net over the vector store (high recall, imprecise ranking), then a cross-encoder re-scores each candidate against the full question text (slower per-pair, but far better at judging actual relevance) before the top-k are handed to the LLM. Re-ranking is toggleable per-request (`use_reranker`) so the before/after difference — in source order, per-source scores, and answer confidence — is directly observable in the UI.
 
 ## Features
 
 - **PDF ingestion** with text extraction and overlapping, sentence-aware chunking
-- **Semantic search** over document chunks using sentence embeddings and cosine similarity
+- **Two-stage retrieval** — bi-encoder vector search over a wide candidate pool, then cross-encoder re-ranking for precision, toggleable per query
 - **Grounded answers** from a local LLM (Ollama), with a deterministic extractive fallback when no LLM is available
-- **Source attribution** — every answer lists which uploaded papers it drew from
-- **Similarity-based confidence score**, not a placeholder heuristic
+- **Source attribution** — every answer lists which uploaded papers it drew from, with both the vector similarity and re-ranked relevance score
+- **Similarity/relevance-based confidence score**, not a placeholder heuristic
 - **Document management** — upload, list, and delete indexed papers, with drag-and-drop in the UI
 - **Type-safe frontend** — a React + TypeScript SPA with interfaces mirroring the backend's Pydantic schemas
 - **Config via environment variables** (`.env`), no hardcoded paths or hosts
@@ -62,6 +65,7 @@ flowchart LR
 | Backend API | FastAPI, Pydantic, Uvicorn |
 | Vector store | ChromaDB (persistent, cosine similarity) |
 | Embeddings | Sentence-Transformers (`all-MiniLM-L6-v2`) |
+| Re-ranking | Cross-Encoder (`ms-marco-MiniLM-L-6-v2`) |
 | LLM | Ollama (local, pluggable model) |
 | PDF parsing | pypdf |
 | Testing | Pytest + FastAPI `TestClient` (backend), Vitest + React Testing Library (frontend) |
@@ -120,6 +124,9 @@ All settings live in [`backend/app/config.py`](backend/app/config.py) and can be
 | `CHUNK_OVERLAP_SENTENCES` | `2` | Sentences carried over between chunks |
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama server URL |
 | `OLLAMA_DEFAULT_MODEL` | *(auto: first available)* | Pin a specific pulled model |
+| `RERANKER_MODEL_NAME` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Cross-encoder re-ranking model |
+| `RERANK_CANDIDATE_MULTIPLIER` | `4` | Candidates fetched per requested result before re-ranking |
+| `RERANK_MAX_CANDIDATES` | `50` | Hard cap on candidates fetched for re-ranking |
 | `MAX_UPLOAD_SIZE_MB` | `25` | Upload size limit |
 
 The frontend has a single build-time variable, `VITE_API_URL` (see [`frontend/.env.example`](frontend/.env.example)), defaulting to `http://localhost:8000`. Vite bakes this in at build time, so it must be a URL reachable from the *browser* — not from inside a Docker network.
@@ -132,7 +139,7 @@ Interactive docs are auto-generated at `http://localhost:8000/docs` (Swagger UI)
 |---|---|---|
 | `GET` | `/` | Health check — subsystem status, available models, chunk count |
 | `POST` | `/upload` | Upload a PDF; extracts, chunks, and indexes it |
-| `POST` | `/query` | Ask a question; returns answer, sources, and confidence |
+| `POST` | `/query` | Ask a question (`use_llm`, `use_reranker` flags); returns answer, per-source similarity/re-rank scores, and confidence |
 | `GET` | `/documents` | List indexed source documents with chunk counts |
 | `DELETE` | `/documents/{source}` | Remove a document and its chunks from the index |
 | `GET` | `/documents/count` | Total indexed chunk count |
@@ -185,7 +192,7 @@ docker-compose.yml
 
 ## Known limitations / roadmap
 
-- Retrieval is single-vector cosine similarity; no re-ranking or hybrid (BM25 + vector) search yet
+- Retrieval is vector search + cross-encoder re-ranking; no hybrid lexical (BM25) search yet
 - No authentication — intended for local/single-user use
 - No streaming responses from the LLM (answers return in one shot)
 - No multi-tenant document isolation (all uploads share one collection)

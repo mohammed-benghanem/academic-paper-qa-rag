@@ -6,13 +6,21 @@ class QueryRequest(BaseModel):
     question: str = Field(..., min_length=1)
     top_k: int | None = Field(default=3, ge=1, le=20)
     use_llm: bool | None = True
+    use_reranker: bool | None = True
+
+
+class SourceInfo(BaseModel):
+    source: str
+    similarity: float
+    rerank_score: float | None = None
 
 
 class QueryResponse(BaseModel):
     answer: str
-    sources: list[str]
+    sources: list[SourceInfo]
     confidence: float
     llm_used: bool
+    reranked: bool
 
 
 class DocumentUpload(BaseModel):
@@ -38,5 +46,6 @@ class HealthResponse(BaseModel):
     model_loaded: bool
     db_initialized: bool
     ollama_available: bool
+    reranker_available: bool
     available_models: list[str]
     document_count: int

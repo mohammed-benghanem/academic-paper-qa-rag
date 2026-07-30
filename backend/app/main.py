@@ -50,6 +50,7 @@ async def health_check(rag_system: AcademicRAGSystem = Depends(get_rag_system)):
         model_loaded=rag_system.embedding_model is not None,
         db_initialized=rag_system.collection is not None,
         ollama_available=rag_system.ollama_available,
+        reranker_available=rag_system.reranker_available,
         available_models=rag_system.get_available_models(),
         document_count=rag_system.get_document_count(),
     )
@@ -59,7 +60,7 @@ async def health_check(rag_system: AcademicRAGSystem = Depends(get_rag_system)):
 async def query_documents(request: QueryRequest, rag_system: AcademicRAGSystem = Depends(get_rag_system)):
     """Query the academic papers database."""
     try:
-        result = rag_system.query(request.question, request.top_k, request.use_llm)
+        result = rag_system.query(request.question, request.top_k, request.use_llm, request.use_reranker)
         return QueryResponse(**result)
     except Exception as e:
         logger.exception("Query failed")
