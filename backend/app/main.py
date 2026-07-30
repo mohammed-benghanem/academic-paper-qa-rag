@@ -1,10 +1,15 @@
+import json
 import logging
 import uuid
 from functools import lru_cache
 from urllib.parse import unquote
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 
 from .config import get_settings
 from .models import (
@@ -16,6 +21,7 @@ from .models import (
     QueryResponse,
 )
 from .rag import AcademicRAGSystem
+from .security import limiter, verify_api_key
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -36,6 +42,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_middleware(SlowAPIMiddleware)
+
 
 @lru_cache
 def get_rag_system() -> AcademicRAGSystem:
@@ -49,27 +59,55 @@ async def health_check(rag_system: AcademicRAGSystem = Depends(get_rag_system)):
         status="healthy",
         model_loaded=rag_system.embedding_model is not None,
         db_initialized=rag_system.collection is not None,
-        ollama_available=rag_system.ollama_available,
+        llm_provider=rag_system.settings.llm_provider,
+        llm_available=rag_system.llm_provider.is_available(),
+        llm_model=rag_system.llm_provider.model_name,
         reranker_available=rag_system.reranker_available,
-        available_models=rag_system.get_available_models(),
         document_count=rag_system.get_document_count(),
     )
 
 
-@app.post("/query", response_model=QueryResponse)
-async def query_documents(request: QueryRequest, rag_system: AcademicRAGSystem = Depends(get_rag_system)):
+@app.post("/query", response_model=QueryResponse, dependencies=[Depends(verify_api_key)])
+@limiter.limit(settings.rate_limit_query)
+async def query_documents(
+    request: Request, payload: QueryRequest, rag_system: AcademicRAGSystem = Depends(get_rag_system)
+):
     """Query the academic papers database."""
     try:
-        result = rag_system.query(request.question, request.top_k, request.use_llm, request.use_reranker)
+        result = rag_system.query(
+            payload.question, payload.top_k, payload.use_llm, payload.use_reranker, payload.use_hybrid
+        )
         return QueryResponse(**result)
     except Exception as e:
         logger.exception("Query failed")
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
-@app.post("/upload", response_model=DocumentUpload)
+def _sse_event(event_type: str, payload: dict) -> str:
+    return f"event: {event_type}\ndata: {json.dumps(payload)}\n\n"
+
+
+@app.post("/query/stream", dependencies=[Depends(verify_api_key)])
+@limiter.limit(settings.rate_limit_query)
+async def query_documents_stream(
+    request: Request, payload: QueryRequest, rag_system: AcademicRAGSystem = Depends(get_rag_system)
+):
+    """Stream the answer to a question as Server-Sent Events (metadata, token*, done|error)."""
+
+    def event_generator():
+        for event in rag_system.query_stream(
+            payload.question, payload.top_k, payload.use_llm, payload.use_reranker, payload.use_hybrid
+        ):
+            event_type = event.pop("type")
+            yield _sse_event(event_type, event)
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@app.post("/upload", response_model=DocumentUpload, dependencies=[Depends(verify_api_key)])
+@limiter.limit(settings.rate_limit_upload)
 async def upload_document(
-    file: UploadFile = File(...), rag_system: AcademicRAGSystem = Depends(get_rag_system)
+    request: Request, file: UploadFile = File(...), rag_system: AcademicRAGSystem = Depends(get_rag_system)
 ):
     """Upload and process an academic paper (PDF)."""
     if not file.filename or not file.filename.lower().endswith(".pdf"):
@@ -114,13 +152,13 @@ async def upload_document(
     return DocumentUpload(document_id=document_id, status="success", chunks_created=chunks_created)
 
 
-@app.get("/documents", response_model=list[DocumentInfo])
+@app.get("/documents", response_model=list[DocumentInfo], dependencies=[Depends(verify_api_key)])
 async def list_documents(rag_system: AcademicRAGSystem = Depends(get_rag_system)):
     """List all uploaded source documents with their chunk counts."""
     return rag_system.list_documents()
 
 
-@app.delete("/documents/{source}", response_model=DeleteResponse)
+@app.delete("/documents/{source}", response_model=DeleteResponse, dependencies=[Depends(verify_api_key)])
 async def delete_document(source: str, rag_system: AcademicRAGSystem = Depends(get_rag_system)):
     """Delete all chunks belonging to a source document (matched by original filename)."""
     try:
@@ -135,16 +173,10 @@ async def delete_document(source: str, rag_system: AcademicRAGSystem = Depends(g
     return DeleteResponse(source=decoded_source, chunks_deleted=deleted)
 
 
-@app.get("/documents/count")
+@app.get("/documents/count", dependencies=[Depends(verify_api_key)])
 async def get_document_count(rag_system: AcademicRAGSystem = Depends(get_rag_system)):
     """Get the count of indexed chunks in the database."""
     return {"document_count": rag_system.get_document_count()}
-
-
-@app.get("/models")
-async def get_available_models(rag_system: AcademicRAGSystem = Depends(get_rag_system)):
-    """Get the list of available Ollama models."""
-    return {"models": rag_system.get_available_models()}
 
 
 if __name__ == "__main__":

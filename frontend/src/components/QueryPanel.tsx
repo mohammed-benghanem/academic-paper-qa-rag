@@ -10,9 +10,10 @@ const SAMPLE_QUESTIONS = [
 ]
 
 interface QueryPanelProps {
-  onSubmit: (question: string, topK: number, useLlm: boolean, useReranker: boolean) => void
+  onSubmit: (question: string, topK: number, useLlm: boolean, useReranker: boolean, useHybrid: boolean) => void
   isLoading: boolean
-  ollamaAvailable: boolean
+  llmAvailable: boolean
+  llmProviderName: string
   rerankerAvailable: boolean
   hasDocuments: boolean
 }
@@ -20,7 +21,8 @@ interface QueryPanelProps {
 export function QueryPanel({
   onSubmit,
   isLoading,
-  ollamaAvailable,
+  llmAvailable,
+  llmProviderName,
   rerankerAvailable,
   hasDocuments,
 }: QueryPanelProps) {
@@ -28,10 +30,11 @@ export function QueryPanel({
   const [topK, setTopK] = useState(3)
   const [useLlm, setUseLlm] = useState(true)
   const [useReranker, setUseReranker] = useState(true)
+  const [useHybrid, setUseHybrid] = useState(true)
 
   const submit = () => {
     if (!question.trim() || isLoading) return
-    onSubmit(question.trim(), topK, useLlm, useReranker)
+    onSubmit(question.trim(), topK, useLlm, useReranker, useHybrid)
   }
 
   return (
@@ -83,11 +86,11 @@ export function QueryPanel({
             <input
               type="checkbox"
               checked={useLlm}
-              disabled={!ollamaAvailable}
+              disabled={!llmAvailable}
               onChange={(e) => setUseLlm(e.target.checked)}
               className="rounded accent-indigo-600"
             />
-            Use AI answer {!ollamaAvailable && '(Ollama offline)'}
+            Use AI answer {!llmAvailable && `(${llmProviderName} offline)`}
           </label>
 
           <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
@@ -99,6 +102,16 @@ export function QueryPanel({
               className="rounded accent-indigo-600"
             />
             Re-rank results {!rerankerAvailable && '(unavailable)'}
+          </label>
+
+          <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={useHybrid}
+              onChange={(e) => setUseHybrid(e.target.checked)}
+              className="rounded accent-indigo-600"
+            />
+            Hybrid search (BM25 + vector)
           </label>
         </div>
 

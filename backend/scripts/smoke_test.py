@@ -27,8 +27,9 @@ def smoke_test() -> bool:
         response.raise_for_status()
         data = response.json()
         print("Backend is running")
-        print(f"  - Ollama available: {data.get('ollama_available')}")
-        print(f"  - Models: {data.get('available_models', [])}")
+        print(f"  - LLM provider: {data.get('llm_provider')}")
+        print(f"  - LLM available: {data.get('llm_available')}")
+        print(f"  - LLM model: {data.get('llm_model')}")
         print(f"  - Document chunks: {data.get('document_count', 0)}")
     except Exception as e:
         print(f"Backend health check failed: {e}")

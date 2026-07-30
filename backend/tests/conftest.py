@@ -4,19 +4,30 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+class _FakeLLMProvider:
+    def __init__(self, available: bool = True, model: str = "fake-model"):
+        self._available = available
+        self.model_name = model
+
+    def is_available(self) -> bool:
+        return self._available
+
+
+class _FakeSettings:
+    llm_provider = "fake-provider"
+
+
 class FakeRAGSystem:
     """In-memory stand-in for AcademicRAGSystem so API tests don't need to load
-    real embedding models, ChromaDB, or Ollama."""
+    real embedding models, ChromaDB, or an LLM provider."""
 
     def __init__(self):
         self.embedding_model = object()
         self.collection = object()
-        self.ollama_available = True
+        self.settings = _FakeSettings()
+        self.llm_provider = _FakeLLMProvider()
         self.reranker_available = True
         self._documents: dict[str, dict[str, Any]] = {}
-
-    def get_available_models(self) -> list[str]:
-        return ["fake-model"]
 
     def get_document_count(self) -> int:
         return sum(doc["chunk_count"] for doc in self._documents.values())
@@ -46,7 +57,14 @@ class FakeRAGSystem:
             return 1
         return 0
 
-    def query(self, question: str, top_k: int = 3, use_llm: bool = True, use_reranker: bool = True):
+    def query(
+        self,
+        question: str,
+        top_k: int = 3,
+        use_llm: bool = True,
+        use_reranker: bool = True,
+        use_hybrid: bool = True,
+    ):
         if not self._documents:
             return {
                 "answer": "No relevant information found in the knowledge base. Please upload some academic papers (PDFs) first.",
@@ -54,6 +72,7 @@ class FakeRAGSystem:
                 "confidence": 0.0,
                 "llm_used": False,
                 "reranked": False,
+                "hybrid": False,
             }
         applied_rerank = use_reranker and self.reranker_available
         return {
@@ -62,19 +81,78 @@ class FakeRAGSystem:
                 {
                     "source": source,
                     "similarity": 0.8,
+                    "bm25_score": None,
                     "rerank_score": 0.95 if applied_rerank else None,
                 }
                 for source in self._documents
             ],
             "confidence": 0.9,
-            "llm_used": use_llm and self.ollama_available,
+            "llm_used": use_llm and self.llm_provider.is_available(),
             "reranked": applied_rerank,
+            "hybrid": use_hybrid,
         }
+
+    def query_stream(
+        self,
+        question: str,
+        top_k: int = 3,
+        use_llm: bool = True,
+        use_reranker: bool = True,
+        use_hybrid: bool = True,
+    ):
+        if not self._documents:
+            yield {
+                "type": "metadata",
+                "sources": [],
+                "confidence": 0.0,
+                "reranked": False,
+                "hybrid": False,
+                "llm_used": False,
+            }
+            yield {
+                "type": "token",
+                "text": "No relevant information found in the knowledge base. Please upload some academic papers (PDFs) first.",
+            }
+            yield {"type": "done"}
+            return
+
+        applied_rerank = use_reranker and self.reranker_available
+        llm_used = use_llm and self.llm_provider.is_available()
+
+        yield {
+            "type": "metadata",
+            "sources": [
+                {
+                    "source": source,
+                    "similarity": 0.8,
+                    "bm25_score": None,
+                    "rerank_score": 0.95 if applied_rerank else None,
+                }
+                for source in self._documents
+            ],
+            "confidence": 0.9,
+            "reranked": applied_rerank,
+            "hybrid": use_hybrid,
+            "llm_used": llm_used,
+        }
+        for word in ["Fake ", "answer ", f"to: {question}"]:
+            yield {"type": "token", "text": word}
+        yield {"type": "done"}
 
 
 @pytest.fixture
 def fake_rag_system():
     return FakeRAGSystem()
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter():
+    """slowapi's in-memory store is a module-level singleton shared across the whole pytest
+    session; reset it before every test so cumulative counts from unrelated tests never bleed in."""
+    from app.main import app
+
+    app.state.limiter.reset()
+    yield
 
 
 @pytest.fixture

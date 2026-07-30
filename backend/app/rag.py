@@ -3,15 +3,16 @@ import io
 import logging
 import math
 import re
+from collections.abc import Iterator
 from typing import Any
 
 import chromadb
-import ollama
 import pypdf
-import requests
+from rank_bm25 import BM25Okapi
 from sentence_transformers import CrossEncoder, SentenceTransformer
 
 from .config import Settings, get_settings
+from .llm_providers import LLMProvider, create_llm_provider
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +29,7 @@ class AcademicRAGSystem:
         self.embedding_model: SentenceTransformer | None = None
         self.chroma_client = None
         self.collection = None
-        self.ollama_available = False
-        self.ollama_client: ollama.Client | None = None
-        self.available_models: list[str] = []
+        self.llm_provider: LLMProvider | None = None
         self.reranker: CrossEncoder | None = None
         self.reranker_available = False
 
@@ -50,7 +49,9 @@ class AcademicRAGSystem:
                 metadata={"description": "Academic papers for Q&A system", "hnsw:space": "cosine"},
             )
 
-            self._initialize_ollama()
+            logger.info(f"Initializing LLM provider '{self.settings.llm_provider}'...")
+            self.llm_provider = create_llm_provider(self.settings)
+
             self._initialize_reranker()
 
             logger.info("RAG system initialized successfully")
@@ -67,38 +68,6 @@ class AcademicRAGSystem:
             logger.exception("Re-ranker model failed to load; falling back to vector search only")
             self.reranker = None
             self.reranker_available = False
-
-    def _initialize_ollama(self):
-        try:
-            response = requests.get(
-                f"{self.settings.ollama_host}/api/tags",
-                timeout=self.settings.ollama_timeout_seconds,
-            )
-            if response.status_code == 200:
-                models_data = response.json().get("models", [])
-                self.available_models = [model["name"] for model in models_data]
-
-                if self.available_models:
-                    self.ollama_available = True
-                    self.ollama_client = ollama.Client(host=self.settings.ollama_host)
-                    logger.info(f"Ollama available. Models: {self.available_models}")
-                else:
-                    logger.warning("Ollama is running but no models are pulled")
-                    self.ollama_available = False
-            else:
-                logger.warning("Ollama did not respond with HTTP 200")
-                self.ollama_available = False
-        except requests.RequestException as e:
-            logger.warning(f"Ollama not available: {e}")
-            self.ollama_available = False
-
-    def _select_model(self) -> str | None:
-        if not self.available_models:
-            return None
-        preferred = self.settings.ollama_default_model
-        if preferred and preferred in self.available_models:
-            return preferred
-        return self.available_models[0]
 
     def extract_text_from_pdf(self, pdf_bytes: bytes) -> str:
         """Extract text from a PDF file's raw bytes."""
@@ -174,15 +143,19 @@ class AcademicRAGSystem:
             logger.exception("Error adding documents")
             raise
 
-    def search(self, query: str, top_k: int = 3, use_reranker: bool = True) -> list[dict[str, Any]]:
-        """Search for relevant chunks. Returns dicts with text/metadata/similarity/rerank_score, most relevant first."""
+    def search(
+        self, query: str, top_k: int = 3, use_reranker: bool = True, use_hybrid: bool = True
+    ) -> list[dict[str, Any]]:
+        """Search for relevant chunks. Returns dicts with text/metadata/similarity/bm25_score/rerank_score,
+        most relevant first."""
         try:
             if self.collection.count() == 0:
                 return []
 
             apply_rerank = use_reranker and self.reranker_available
+            apply_wide_pool = apply_rerank or use_hybrid
 
-            if apply_rerank:
+            if apply_wide_pool:
                 candidate_k = min(
                     self.collection.count(),
                     max(top_k, top_k * self.settings.rerank_candidate_multiplier),
@@ -191,25 +164,13 @@ class AcademicRAGSystem:
             else:
                 candidate_k = min(top_k, self.collection.count())
 
-            query_embedding = self.embedding_model.encode([query], normalize_embeddings=True).tolist()
+            vector_candidates = self._vector_search(query, candidate_k)
 
-            results = self.collection.query(
-                query_embeddings=query_embedding,
-                n_results=candidate_k,
-                include=["documents", "metadatas", "distances"],
-            )
-
-            documents = results["documents"][0]
-            metadatas = results["metadatas"][0]
-            distances = results["distances"][0]
-
-            # Cosine distance -> similarity in [0, 1] (clamped for numerical safety).
-            similarities = [max(0.0, min(1.0, 1 - d)) for d in distances]
-
-            candidates = [
-                {"text": doc, "metadata": meta, "similarity": sim, "rerank_score": None}
-                for doc, meta, sim in zip(documents, metadatas, similarities, strict=True)
-            ]
+            if use_hybrid:
+                bm25_candidates = self._bm25_search(query, candidate_k)
+                candidates = self._fuse_hybrid_candidates(vector_candidates, bm25_candidates, candidate_k)
+            else:
+                candidates = vector_candidates
 
             if apply_rerank:
                 return self.rerank(query, candidates, top_k)
@@ -217,6 +178,93 @@ class AcademicRAGSystem:
         except Exception:
             logger.exception("Error searching")
             return []
+
+    def _vector_search(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        """Bi-encoder cosine-similarity search over the vector store."""
+        query_embedding = self.embedding_model.encode([query], normalize_embeddings=True).tolist()
+
+        results = self.collection.query(
+            query_embeddings=query_embedding,
+            n_results=top_k,
+            include=["documents", "metadatas", "distances"],
+        )
+
+        ids = results["ids"][0]
+        documents = results["documents"][0]
+        metadatas = results["metadatas"][0]
+        distances = results["distances"][0]
+
+        # Cosine distance -> similarity in [0, 1] (clamped for numerical safety).
+        similarities = [max(0.0, min(1.0, 1 - d)) for d in distances]
+
+        return [
+            {"id": doc_id, "text": doc, "metadata": meta, "similarity": sim, "bm25_score": None, "rerank_score": None}
+            for doc_id, doc, meta, sim in zip(ids, documents, metadatas, similarities, strict=True)
+        ]
+
+    @staticmethod
+    def _tokenize(text: str) -> list[str]:
+        return re.findall(r"\w+", text.lower())
+
+    def _bm25_search(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        """Lexical (keyword) search over the full corpus via BM25."""
+        corpus = self.collection.get(include=["documents", "metadatas"])
+        ids = corpus.get("ids", [])
+        documents = corpus.get("documents", [])
+        metadatas = corpus.get("metadatas", [])
+
+        if not documents:
+            return []
+
+        bm25 = BM25Okapi([self._tokenize(doc) for doc in documents])
+        # rank_bm25's classic Robertson-Sparck Jones IDF goes negative for terms that appear in
+        # most/all documents (common in small corpora), which can swamp genuinely rare-term matches
+        # with a negative score. Production BM25 implementations (Elasticsearch, Lucene) floor IDF at
+        # 0 to avoid this; do the same here.
+        bm25.idf = {term: max(0.0, idf) for term, idf in bm25.idf.items()}
+        scores = bm25.get_scores(self._tokenize(query))
+
+        ranked_indices = sorted(range(len(documents)), key=lambda i: scores[i], reverse=True)[:top_k]
+
+        return [
+            {
+                "id": ids[i],
+                "text": documents[i],
+                "metadata": metadatas[i],
+                "similarity": None,
+                "bm25_score": float(scores[i]),
+                "rerank_score": None,
+            }
+            for i in ranked_indices
+            if scores[i] > 0
+        ]
+
+    @staticmethod
+    def _reciprocal_rank_fusion(ranked_id_lists: list[list[str]], k: int = 60) -> dict[str, float]:
+        """Combine multiple rankings into one fused score per id, favoring ids that rank highly in more than one list."""
+        scores: dict[str, float] = {}
+        for ranked_ids in ranked_id_lists:
+            for rank, doc_id in enumerate(ranked_ids):
+                scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (k + rank + 1)
+        return scores
+
+    def _fuse_hybrid_candidates(
+        self, vector_candidates: list[dict[str, Any]], bm25_candidates: list[dict[str, Any]], top_k: int
+    ) -> list[dict[str, Any]]:
+        """Merge vector and BM25 candidates by id, ranked by Reciprocal Rank Fusion."""
+        by_id = {c["id"]: dict(c) for c in vector_candidates}
+        for c in bm25_candidates:
+            if c["id"] in by_id:
+                by_id[c["id"]]["bm25_score"] = c["bm25_score"]
+            else:
+                by_id[c["id"]] = c
+
+        fused_scores = self._reciprocal_rank_fusion(
+            [[c["id"] for c in vector_candidates], [c["id"] for c in bm25_candidates]]
+        )
+
+        ordered_ids = sorted(by_id, key=lambda doc_id: fused_scores.get(doc_id, 0.0), reverse=True)
+        return [by_id[doc_id] for doc_id in ordered_ids[:top_k]]
 
     def rerank(self, query: str, candidates: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
         """Re-score candidates with the cross-encoder and return the top_k, most relevant first."""
@@ -233,15 +281,10 @@ class AcademicRAGSystem:
         candidates.sort(key=lambda c: c["rerank_score"], reverse=True)
         return candidates[:top_k]
 
-    def generate_answer_with_ollama(self, question: str, context: list[str]) -> str:
-        try:
-            model = self._select_model()
-            if not model:
-                return self.generate_simple_answer(question, context)
+    def _build_prompt(self, question: str, context: list[str]) -> tuple[str, str]:
+        context_text = "\n\n".join(f"Source {i + 1}: {doc}" for i, doc in enumerate(context))
 
-            context_text = "\n\n".join(f"Source {i + 1}: {doc}" for i, doc in enumerate(context))
-
-            system_prompt = """You are an expert academic research assistant. Your task is to provide accurate, comprehensive answers based ONLY on the provided context from academic papers.
+        system_prompt = """You are an expert academic research assistant. Your task is to provide accurate, comprehensive answers based ONLY on the provided context from academic papers.
 
 IMPORTANT GUIDELINES:
 1. Answer using ONLY the information from the provided context
@@ -252,28 +295,29 @@ IMPORTANT GUIDELINES:
 6. Do not add any information not present in the context
 7. If the question is complex, break down the answer into logical sections"""
 
-            prompt = f"""CONTEXT FROM ACADEMIC PAPERS:
+        prompt = f"""CONTEXT FROM ACADEMIC PAPERS:
 {context_text}
 
 QUESTION: {question}
 
 Based strictly on the context above, please provide a comprehensive answer:"""
 
-            response = self.ollama_client.generate(
-                model=model,
-                prompt=prompt,
-                system=system_prompt,
-                options={
-                    "temperature": self.settings.llm_temperature,
-                    "top_k": 40,
-                    "top_p": 0.9,
-                    "num_predict": self.settings.llm_num_predict,
-                },
-            )
+        return system_prompt, prompt
 
-            return response["response"]
+    def generate_answer_stream(self, question: str, context: list[str]) -> Iterator[str]:
+        """Yield the answer text incrementally as the configured LLM provider generates it."""
+        if not self.llm_provider.is_available():
+            yield self.generate_simple_answer(question, context)
+            return
+
+        system_prompt, prompt = self._build_prompt(question, context)
+        yield from self.llm_provider.generate_stream(system_prompt, prompt)
+
+    def generate_answer(self, question: str, context: list[str]) -> str:
+        try:
+            return "".join(self.generate_answer_stream(question, context))
         except Exception:
-            logger.exception("Error generating answer with Ollama")
+            logger.exception("Error generating answer")
             return self.generate_simple_answer(question, context)
 
     def generate_simple_answer(self, question: str, context: list[str]) -> str:
@@ -290,11 +334,64 @@ Based strictly on the context above, please provide a comprehensive answer:"""
 **Relevant information found:**
 {context_summary}
 
-**Note:** This is an extractive result. Start Ollama with a pulled model for AI-generated answers."""
+**Note:** This is an extractive result. Configure an LLM provider (Ollama, OpenAI, or Anthropic) for AI-generated answers."""
 
-    def query(self, question: str, top_k: int = 3, use_llm: bool = True, use_reranker: bool = True) -> dict[str, Any]:
+    def _build_result_metadata(self, search_results: list[dict[str, Any]]) -> dict[str, Any]:
+        """Compute deduplicated sources, confidence, and which retrieval stages were applied."""
+        applied_rerank = any(r["rerank_score"] is not None for r in search_results)
+        applied_hybrid = any(r["bm25_score"] is not None for r in search_results)
+
+        sources = []
+        seen_sources = set()
+        for r in search_results:
+            source = r["metadata"].get("source", "Unknown")
+            if source in seen_sources:
+                continue
+            seen_sources.add(source)
+            sources.append(
+                {
+                    "source": source,
+                    "similarity": round(r["similarity"], 4) if r["similarity"] is not None else None,
+                    "bm25_score": round(r["bm25_score"], 4) if r["bm25_score"] is not None else None,
+                    "rerank_score": round(r["rerank_score"], 4) if r["rerank_score"] is not None else None,
+                }
+            )
+
+        if applied_rerank:
+            confidence = sum(r["rerank_score"] for r in search_results) / len(search_results)
+        else:
+            bm25_scores = [r["bm25_score"] for r in search_results if r["bm25_score"] is not None]
+            lo, hi = (min(bm25_scores), max(bm25_scores)) if bm25_scores else (0.0, 0.0)
+            span = hi - lo
+
+            def normalized_bm25(score: float) -> float:
+                return (score - lo) / span if span > 0 else 1.0
+
+            per_result_scores = [
+                r["similarity"]
+                if r["similarity"] is not None
+                else (normalized_bm25(r["bm25_score"]) if r["bm25_score"] is not None else 0.0)
+                for r in search_results
+            ]
+            confidence = sum(per_result_scores) / len(per_result_scores)
+
+        return {
+            "sources": sources,
+            "confidence": round(confidence, 4),
+            "reranked": applied_rerank,
+            "hybrid": applied_hybrid,
+        }
+
+    def query(
+        self,
+        question: str,
+        top_k: int = 3,
+        use_llm: bool = True,
+        use_reranker: bool = True,
+        use_hybrid: bool = True,
+    ) -> dict[str, Any]:
         try:
-            search_results = self.search(question, top_k, use_reranker)
+            search_results = self.search(question, top_k, use_reranker, use_hybrid)
 
             if not search_results:
                 return {
@@ -303,45 +400,19 @@ Based strictly on the context above, please provide a comprehensive answer:"""
                     "confidence": 0.0,
                     "llm_used": False,
                     "reranked": False,
+                    "hybrid": False,
                 }
 
             documents = [r["text"] for r in search_results]
-            applied_rerank = any(r["rerank_score"] is not None for r in search_results)
+            metadata = self._build_result_metadata(search_results)
 
-            sources = []
-            seen_sources = set()
-            for r in search_results:
-                source = r["metadata"].get("source", "Unknown")
-                if source in seen_sources:
-                    continue
-                seen_sources.add(source)
-                sources.append(
-                    {
-                        "source": source,
-                        "similarity": round(r["similarity"], 4),
-                        "rerank_score": round(r["rerank_score"], 4) if r["rerank_score"] is not None else None,
-                    }
-                )
-
-            if use_llm and self.ollama_available:
-                answer = self.generate_answer_with_ollama(question, documents)
-                llm_used = self._select_model() is not None
+            llm_used = bool(use_llm and self.llm_provider.is_available())
+            if llm_used:
+                answer = self.generate_answer(question, documents)
             else:
                 answer = self.generate_simple_answer(question, documents)
-                llm_used = False
 
-            if applied_rerank:
-                confidence = sum(r["rerank_score"] for r in search_results) / len(search_results)
-            else:
-                confidence = sum(r["similarity"] for r in search_results) / len(search_results)
-
-            return {
-                "answer": answer,
-                "sources": sources,
-                "confidence": round(confidence, 4),
-                "llm_used": llm_used,
-                "reranked": applied_rerank,
-            }
+            return {"answer": answer, "llm_used": llm_used, **metadata}
         except Exception as e:
             logger.exception("Error in query")
             return {
@@ -350,7 +421,62 @@ Based strictly on the context above, please provide a comprehensive answer:"""
                 "confidence": 0.0,
                 "llm_used": False,
                 "reranked": False,
+                "hybrid": False,
             }
+
+    def query_stream(
+        self,
+        question: str,
+        top_k: int = 3,
+        use_llm: bool = True,
+        use_reranker: bool = True,
+        use_hybrid: bool = True,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield {"type": ...} events: one "metadata" event, then "token" events, then "done" (or "error")."""
+        try:
+            search_results = self.search(question, top_k, use_reranker, use_hybrid)
+
+            if not search_results:
+                yield {
+                    "type": "metadata",
+                    "sources": [],
+                    "confidence": 0.0,
+                    "reranked": False,
+                    "hybrid": False,
+                    "llm_used": False,
+                }
+                yield {
+                    "type": "token",
+                    "text": "No relevant information found in the knowledge base. Please upload some academic papers (PDFs) first.",
+                }
+                yield {"type": "done"}
+                return
+
+            documents = [r["text"] for r in search_results]
+            metadata = self._build_result_metadata(search_results)
+            llm_used = bool(use_llm and self.llm_provider.is_available())
+
+            yield {"type": "metadata", **metadata, "llm_used": llm_used}
+
+            if llm_used:
+                streamed_any = False
+                try:
+                    for chunk in self.generate_answer_stream(question, documents):
+                        streamed_any = True
+                        yield {"type": "token", "text": chunk}
+                except Exception:
+                    logger.exception("Error during streaming generation")
+                    if streamed_any:
+                        yield {"type": "token", "text": "\n\n*(connection to the LLM was interrupted)*"}
+                    else:
+                        yield {"type": "token", "text": self.generate_simple_answer(question, documents)}
+            else:
+                yield {"type": "token", "text": self.generate_simple_answer(question, documents)}
+
+            yield {"type": "done"}
+        except Exception as e:
+            logger.exception("Error in query_stream")
+            yield {"type": "error", "message": str(e)}
 
     def get_document_count(self) -> int:
         try:
@@ -391,6 +517,3 @@ Based strictly on the context above, please provide a comprehensive answer:"""
         except Exception:
             logger.exception(f"Error deleting document '{source}'")
             raise
-
-    def get_available_models(self) -> list[str]:
-        return self.available_models
